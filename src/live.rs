@@ -14,6 +14,7 @@ use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::{
     runtime::{Builder, Runtime},
     task::JoinHandle,
@@ -25,6 +26,10 @@ type SendMessage = Arc<dyn Fn(Value) + Send + Sync>;
 #[cfg(test)]
 mod tests;
 
+/// How long to wait before each attempt to replace a dead hub connection.
+const RECONNECT: &[Duration] =
+    &[Duration::ZERO, Duration::from_secs(1), Duration::from_secs(5), Duration::from_secs(15)];
+
 struct Target {
     transport: Arc<dyn Transport>,
     org_url: String,
@@ -32,6 +37,7 @@ struct Target {
     item: Item,
     hub_url: String,
     host: String,
+    reconnect: &'static [Duration],
 }
 
 enum Item {
@@ -69,7 +75,7 @@ impl Target {
             .ok_or_else(|| Error::user("Organization is not configured."))?
             .id;
         let hub_url = format!("{org_url}{hub_path}");
-        Ok(Self { transport: app.transport, org_url, org, item, hub_url, host })
+        Ok(Self { transport: app.transport, org_url, org, item, hub_url, host, reconnect: RECONNECT })
     }
 
     fn resource(&self) -> Resource {
@@ -114,7 +120,18 @@ impl Target {
         Ok((hub, snapshot))
     }
 
-    async fn listen(self: Arc<Self>, mut hub: Hub, id: String, send: SendMessage) {
+    /// Replaces a dead hub connection. The fresh snapshot covers whatever changed while it was down.
+    async fn reconnect(self: &Arc<Self>, http: &Client) -> Option<(Hub, Value)> {
+        for delay in self.reconnect {
+            tokio::time::sleep(*delay).await;
+            if let Ok(fresh) = self.synchronized(http).await {
+                return Some(fresh);
+            }
+        }
+        None
+    }
+
+    async fn listen(self: Arc<Self>, mut hub: Hub, id: String, send: SendMessage, http: Client) {
         let event = |method: &str, mut params: Value| {
             params["subscription"] = json!(id);
             let name = format!("{}.{method}", self.resource().prefix());
@@ -124,11 +141,22 @@ impl Target {
             let sections = if hub.pending.is_empty() {
                 match hub.next().await {
                     Ok(sections) => sections,
-                    Err(_) => break,
+                    Err(_) => match self.reconnect(&http).await {
+                        Some((fresh, snapshot)) => {
+                            hub = fresh;
+                            event("changed", json!({"changes":snapshot}));
+                            continue;
+                        }
+                        None => break,
+                    },
                 }
             } else {
                 std::mem::take(&mut hub.pending)
             };
+            // Keepalives and other hubs' callbacks change nothing.
+            if sections.is_empty() {
+                continue;
+            }
             match self.load(sections).await {
                 Ok(changes) => event("changed", json!({"changes":changes})),
                 Err(_) => break,
@@ -180,7 +208,7 @@ impl Session {
         // written. Holding the table until the listener is in it makes that close wait for it.
         let mut entries = self.entries.lock().unwrap();
         reply(json!({"subscription":id, "snapshot":snapshot}));
-        let listener = self.runtime.spawn(target.listen(hub, id.clone(), self.send.clone()));
+        let listener = self.runtime.spawn(target.listen(hub, id.clone(), self.send.clone(), self.http.clone()));
         entries.insert(id, listener);
         Ok(())
     }

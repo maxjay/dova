@@ -84,13 +84,15 @@ impl Hub {
             .into_websocket()
             .await
             .map_err(|_| Error::external("Azure refused the live WebSocket upgrade."))?;
-        let idle = negotiation["KeepAliveTimeout"].as_f64().unwrap_or(30.0);
+        // Azure keeps a live connection talking at least this often; past it the connection is dead
+        // even when the socket still looks open, which is when Azure's own client reconnects.
+        let idle = negotiation["KeepAliveTimeout"].as_f64().unwrap_or(40.0);
         let mut hub = Hub {
             socket,
             resource,
             id,
             pending: Sections::new(),
-            idle_timeout: Duration::from_secs_f64((idle * 2.0).clamp(30.0, 180.0)),
+            idle_timeout: Duration::from_secs_f64(idle.clamp(1.0, 180.0)),
         };
         let init = hub.frame().await?;
         if init["S"] != 1 || control(endpoint("start", &params)?)?["Response"] != "started" {
