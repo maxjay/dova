@@ -114,6 +114,48 @@ fn a_hub_that_goes_silent_is_replaced_and_the_pr_reread() {
     socket.join().unwrap();
 }
 
+#[test]
+fn asked_for_pictures_a_view_puts_each_in_place_and_fetches_it_once() {
+    let shot = "https://dev.azure.com/acme/project/_apis/git/repositories/repo/pullRequests/9/attachments/shot.png";
+    let description = format!("![shot]({shot})");
+    let ado = Arc::new(fake_ado(Box::new(move |r| {
+        if r.path.ends_with("/attachments/shot.png") {
+            return Some(crate::testing::bytes_response(b"\x89PNG\r\n\x1a\nthe picture"));
+        }
+        if r.path.ends_with("/workitems") {
+            return ok(json!({"value":[]}));
+        }
+        let data = json!({"pullRequest":rest_pr(9,json!({"title":"snapshot","description":description,"reviewers":[]})),
+            "discussionThreads":[],"latestIterationId":2,"iterations":[{"id":2,"commonRefCommit":{"commitId":"base"},"sourceRefCommit":{"commitId":"head"}}],
+            "latestChanges":{"changeEntries":[]},"labels":[],"policies":[],"statuses":[]});
+        ok(json!({"dataProviders":{"ms.vss-code-web.pr-detail-data-provider":data}}))
+    })));
+    let mut pr =
+        crate::ado::map::to_pull_request(&rest_pr(9, json!({})), "https://dev.azure.com/acme", "project", "repo");
+    pr.repo_id = Some("repo".into());
+    let target = Target {
+        transport: ado.clone(),
+        org_url: "https://dev.azure.com/acme".into(),
+        org: "acme".into(),
+        item: Item::Pr(Box::new(pr)),
+        hub_url: String::new(),
+        host: "host".into(),
+        reconnect: &[],
+        pictures: Some(Mutex::default()),
+    };
+    let picture = "![shot](data:image/png;base64,iVBORw0KGgp0aGUgcGljdHVyZQ==)";
+    let sections = Resource::Pr.sections();
+    assert_eq!(target.read(&sections).unwrap()["details"]["description"], picture);
+    // Read again, as for a change, it is put in place without being fetched again.
+    assert_eq!(target.read(&sections).unwrap()["details"]["description"], picture);
+    let fetched = ado.requests().into_iter().filter(|r| r.path.contains("/attachments/")).count();
+    assert_eq!(fetched, 1);
+
+    // Unasked, the link stays.
+    let plain = Target { pictures: None, ..target };
+    assert_eq!(plain.read(&sections).unwrap()["details"]["description"], format!("![shot]({shot})"));
+}
+
 fn pr_target(hub_url: String) -> Arc<Target> {
     target(hub_url, json!({"ConnectionToken":"test"}), &[])
 }
@@ -151,5 +193,6 @@ fn target(hub_url: String, negotiate: Value, reconnect: &'static [Duration]) -> 
         hub_url,
         host: "host".into(),
         reconnect,
+        pictures: None,
     })
 }

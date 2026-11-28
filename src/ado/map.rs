@@ -146,7 +146,9 @@ fn items(list: &Value) -> &[Value] {
 
 /// Threads people wrote in, not the ones made only of system notes ("X pushed 2 commits").
 pub fn is_discussion(raw: &Value) -> bool {
-    let written = |c: &Value| comment_type(c) != "system" && !c["content"].as_str().unwrap_or("").trim().is_empty();
+    let written = |c: &Value| {
+        c["isDeleted"] != true && comment_type(c) != "system" && !c["content"].as_str().unwrap_or("").trim().is_empty()
+    };
     raw["isDeleted"] != true && items(&raw["comments"]).iter().any(written)
 }
 
@@ -208,6 +210,7 @@ pub fn to_thread(raw: &Value) -> Thread {
         }),
         comments: items(&raw["comments"])
             .iter()
+            .filter(|c| c["isDeleted"] != true)
             .map(|c| Comment {
                 id: c["id"].as_u64().unwrap_or(0),
                 author: c["author"]["displayName"].as_str().map(str::to_string),

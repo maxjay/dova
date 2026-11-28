@@ -38,6 +38,9 @@ struct Target {
     hub_url: String,
     host: String,
     reconnect: &'static [Duration],
+    /// With `inlineImages`: each picture on Azure DevOps put where its link is, as `inline` does,
+    /// and kept by its address for as long as the view is open.
+    pictures: Option<Mutex<HashMap<String, String>>>,
 }
 
 enum Item {
@@ -46,7 +49,7 @@ enum Item {
 }
 
 impl Target {
-    fn resolve(app: App, resource: Resource, id: u64) -> Result<Self> {
+    fn resolve(app: App, resource: Resource, id: u64, pictures: bool) -> Result<Self> {
         let org_url = app.org_url(None)?;
         let ado = app.ado(&org_url);
         let (item, hub_path) = match resource {
@@ -75,7 +78,8 @@ impl Target {
             .ok_or_else(|| Error::user("Organization is not configured."))?
             .id;
         let hub_url = format!("{org_url}{hub_path}");
-        Ok(Self { transport: app.transport, org_url, org, item, hub_url, host, reconnect: RECONNECT })
+        let pictures = pictures.then(Mutex::default);
+        Ok(Self { transport: app.transport, org_url, org, item, hub_url, host, reconnect: RECONNECT, pictures })
     }
 
     fn resource(&self) -> Resource {
@@ -87,12 +91,20 @@ impl Target {
 
     fn read(&self, sections: &Sections) -> Result<Value> {
         let ado = AdoClient::new(self.transport.as_ref(), &self.org_url);
-        match &self.item {
-            Item::Pr(pr) => Ok(ado.read_pr(pr, sections)?.snapshot),
+        let mut read = match &self.item {
+            Item::Pr(pr) => ado.read_pr(pr, sections)?.snapshot,
             Item::Wi { id, project } => {
-                Ok(ado.read_ticket(*id, sections, &mut project.lock().unwrap())?.snapshot(&self.org_url, sections))
+                ado.read_ticket(*id, sections, &mut project.lock().unwrap())?.snapshot(&self.org_url, sections)
             }
+        };
+        if let Some(kept) = &self.pictures {
+            // Each address is whole, so the client needs no organization of its own.
+            let ado = AdoClient::new(self.transport.as_ref(), "");
+            // Only pictures are kept: one read that failed part way leaves nothing wrong behind.
+            let mut kept = kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            crate::images::inline_kept(&ado, &mut read, &mut kept);
         }
+        Ok(read)
     }
 
     async fn load(self: &Arc<Self>, sections: Sections) -> Result<Value> {
@@ -198,7 +210,9 @@ impl Session {
             .and_then(|v| v.as_u64().or_else(|| urls::parse_id(v.as_str()?)))
             .filter(|id| *id > 0)
             .ok_or_else(|| RpcError::new(-32602, "Expected a positive resource id."))?;
-        Ok(self.open_target(Arc::new(Target::resolve(app, resource, id)?), reply)?)
+        // A flag of every method, as for the others.
+        let pictures = params.get("inlineImages") == Some(&Value::Bool(true));
+        Ok(self.open_target(Arc::new(Target::resolve(app, resource, id, pictures)?), reply)?)
     }
 
     fn open_target(&self, target: Arc<Target>, reply: impl FnOnce(Value)) -> Result<()> {
