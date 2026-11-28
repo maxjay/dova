@@ -7,6 +7,7 @@
 //! picture itself, as a `data:` URL, which loads anywhere.
 
 use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::path::Path;
@@ -156,6 +157,14 @@ fn each_text<'a>(data: &'a mut Value, texts: &mut Vec<&'a mut String>) {
 /// Every picture on Azure DevOps that a command's result shows, put where
 /// its link is. Each is fetched once however often it is shown.
 pub fn inline(app: &App, data: &mut Value) {
+    // Each address is whole, so the client needs no organization of its own.
+    inline_kept(&app.ado(""), data, &mut HashMap::new());
+}
+
+/// The same, keeping each picture it fetched in `kept` by its address. Given the same `kept`
+/// again, as a live view is for each change, a picture shown before is not fetched again. One
+/// that couldn't be had isn't kept: it is tried again the next time it is shown.
+pub fn inline_kept(ado: &AdoClient, data: &mut Value, kept: &mut HashMap<String, String>) {
     let mut texts = Vec::new();
     each_text(data, &mut texts);
     let shown: Vec<(usize, Range<usize>)> = texts
@@ -163,20 +172,19 @@ pub fn inline(app: &App, data: &mut Value) {
         .enumerate()
         .flat_map(|(at, text)| pictures(text).into_iter().map(move |span| (at, span)))
         .collect();
-    let mut addresses: Vec<String> = shown.iter().map(|(at, span)| texts[*at][span.clone()].to_string()).collect();
-    addresses.sort();
-    addresses.dedup();
-    if addresses.is_empty() {
-        return;
-    }
-    // Each address is whole, so the client needs no organization of its own.
-    let ado = app.ado("");
+    let mut missing: Vec<String> = shown
+        .iter()
+        .map(|(at, span)| texts[*at][span.clone()].to_string())
+        .filter(|address| !kept.contains_key(address))
+        .collect();
+    missing.sort();
+    missing.dedup();
     let fetched: Vec<Option<String>> =
-        addresses.chunks(AT_ONCE).flat_map(|some| crate::par::map(some, |address| data_url(&ado, address))).collect();
+        missing.chunks(AT_ONCE).flat_map(|some| crate::par::map(some, |address| data_url(ado, address))).collect();
+    kept.extend(missing.into_iter().zip(fetched).filter_map(|(address, picture)| Some((address, picture?))));
     // Last first, so the earlier spans of a text still point at the right place.
     for (at, span) in shown.into_iter().rev() {
-        let found = addresses.binary_search(&texts[at][span.clone()].to_string()).ok();
-        if let Some(picture) = found.and_then(|found| fetched[found].as_ref()) {
+        if let Some(picture) = kept.get(&texts[at][span.clone()]) {
             texts[at].replace_range(span, picture);
         }
     }

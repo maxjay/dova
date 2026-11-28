@@ -178,7 +178,6 @@ impl AdoClient<'_> {
                 .filter(|t| is_discussion(t))
                 .map(to_thread)
                 .collect();
-            out["discussion"] = json!(&read.threads);
         }
         if sections.contains(&WorkItems) {
             out["workItems"] = json!(&read.work_items);
@@ -195,6 +194,10 @@ impl AdoClient<'_> {
                 })).collect::<Vec<_>>()});
                 read.files = Some((iteration, files));
             }
+        }
+        // Written once each thread is settled: one on a file the pull request no longer changes is on no line.
+        if sections.contains(&Discussion) {
+            out["discussion"] = json!(&read.threads);
         }
         Ok(read)
     }
@@ -228,7 +231,7 @@ mod tests {
                     272 => {}
                     792 => {
                         review["discussionThreads"] = json!([
-                            {"id":1,"status":1,"comments":[{"commentType":1,"content":"one"}],
+                            {"id":1,"status":1,"comments":[{"commentType":1,"content":"one"},{"commentType":1,"content":"taken back","isDeleted":true}],
                              "threadContext":{"filePath":"/new","rightFileStart":{"line":5}}},
                             {"id":2,"status":2,"comments":[{"commentType":1,"content":"two"}],
                              "threadContext":{"filePath":"/reverted","leftFileStart":{"line":1}}},
@@ -255,6 +258,15 @@ mod tests {
         assert_eq!(diff["files"][0]["change"], "deleted");
         assert_eq!(diff["files"][1]["path"], "/new");
         assert_eq!(bed.ado.requests().len(), 7);
+
+        // A live view's snapshot has its threads settled the same way.
+        let pr = crate::ado::map::to_pull_request(&rest_pr(9, json!({})), "https://dev.azure.com/contoso", "p", "r");
+        let ado = AdoClient::new(bed.ado.as_ref(), "https://dev.azure.com/contoso");
+        let snapshot = ado.read_pr(&pr, &[crate::ado::sections::Section::Discussion].into()).unwrap().snapshot;
+        assert_eq!(snapshot["discussion"][0]["location"]["line"], 5);
+        assert_eq!(snapshot["discussion"][1]["location"]["outdated"], true);
+        // A comment someone deleted is not shown.
+        assert_eq!(snapshot["discussion"][0]["comments"].as_array().unwrap().len(), 1);
     }
 
     #[test]
