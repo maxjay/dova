@@ -22,6 +22,8 @@ fn replies_before_queued_changes_and_stops_after_a_disconnect() {
         ws.send(text(callback("onDiscussionsUpdated"))).unwrap();
         ws.send(text(json!({"I":"0"}))).unwrap();
         commands.recv_timeout(LIMIT).unwrap();
+        // A keepalive must not reach the client as an empty change.
+        ws.send(text(json!({}))).unwrap();
         ws.send(text(json!({"M":[{"H":"PullRequestDetailHub","M":"OnLabelsUpdated","A":[]}]}))).unwrap();
         commands.recv_timeout(LIMIT).unwrap();
         ws.send(text(json!({"D":1}))).unwrap();
@@ -75,10 +77,51 @@ fn a_close_sent_the_moment_open_replies_finds_its_subscription() {
     socket.join().unwrap();
 }
 
+#[test]
+fn a_hub_that_goes_silent_is_replaced_and_the_pr_reread() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/acme", listener.local_addr().unwrap());
+    let socket = thread::spawn(move || {
+        let accept = || {
+            let (conn, _) = listener.accept().unwrap();
+            conn.set_read_timeout(Some(LIMIT)).unwrap();
+            let mut ws = tungstenite::accept(conn).unwrap();
+            ws.send(Message::text(json!({"S":1}).to_string())).unwrap();
+            ws.read().unwrap();
+            ws.send(Message::text(json!({"I":"0"}).to_string())).unwrap();
+            ws
+        };
+        // The first connection never sends another frame, not even a keepalive.
+        let mut silent = accept();
+        let mut fresh = accept();
+        assert!(silent.read().is_err(), "the dead connection was not dropped");
+        let labels = json!({"M":[{"H":"PullRequestDetailHub","M":"OnLabelsUpdated","A":[]}]});
+        fresh.send(Message::text(labels.to_string())).unwrap();
+        while fresh.read().is_ok() {}
+    });
+    let (messages, client) = mpsc::channel();
+    let session = Session::new(Arc::new(move |m| messages.send(m).unwrap())).unwrap();
+    let (opened, reply) = mpsc::channel();
+    let target = target(base, json!({"ConnectionToken":"test","KeepAliveTimeout":1}), &[Duration::ZERO]);
+    session.open_target(target, |r| opened.send(r).unwrap()).unwrap();
+    let params = json!({"subscription":reply.recv_timeout(LIMIT).unwrap()["subscription"]});
+    let next = || client.recv_timeout(LIMIT).unwrap();
+    let reread = next();
+    assert_eq!(reread["method"], "pr.changed");
+    assert_eq!(reread["params"]["changes"]["details"]["title"], "snapshot");
+    assert_eq!(next()["params"]["changes"], json!({"labels":[{"name":"updated"}]}));
+    session.close(params.as_object().unwrap()).unwrap();
+    socket.join().unwrap();
+}
+
 fn pr_target(hub_url: String) -> Arc<Target> {
-    let ado = Arc::new(fake_ado(Box::new(|r| {
+    target(hub_url, json!({"ConnectionToken":"test"}), &[])
+}
+
+fn target(hub_url: String, negotiate: Value, reconnect: &'static [Duration]) -> Arc<Target> {
+    let ado = Arc::new(fake_ado(Box::new(move |r| {
         if r.path.ends_with("/negotiate") {
-            return ok(json!({"ConnectionToken":"test"}));
+            return ok(negotiate.clone());
         }
         if r.path.ends_with("/start") {
             return ok(json!({"Response":"started"}));
@@ -107,5 +150,6 @@ fn pr_target(hub_url: String) -> Arc<Target> {
         item: Item::Pr(Box::new(pr)),
         hub_url,
         host: "host".into(),
+        reconnect,
     })
 }
