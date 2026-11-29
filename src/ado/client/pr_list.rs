@@ -123,8 +123,16 @@ impl AdoClient<'_> {
             let count = stat["activeCommentsCount"].as_u64().ok_or_else(|| missing("open thread count"))?;
             data.open_threads.insert(artifact.to_owned(), count);
         }
-        let runs = &result[RUNS];
-        for item in runs["runs"].as_array().ok_or_else(|| missing("pipeline runs"))? {
+        // With no run for any of the pull requests, Azure DevOps leaves `runs` out and sends only
+        // `{"continuationToken": null}`: that is no runs, not a broken answer.
+        let runs = match &result[RUNS] {
+            Value::Object(provider) => match provider.get("runs") {
+                None | Some(Value::Null) => &[][..],
+                Some(runs) => runs.as_array().ok_or_else(|| missing("pipeline runs"))?,
+            },
+            _ => return Err(missing("pipeline runs")),
+        };
+        for item in runs {
             let run = &item["run"];
             let (Some(repo), Some(branch)) = (run["repository"]["id"].as_str(), run["sourceBranch"].as_str()) else {
                 continue;

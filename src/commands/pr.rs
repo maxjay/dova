@@ -715,6 +715,45 @@ mod tests {
     }
 
     #[test]
+    fn lists_them_when_none_has_a_pipeline_run() {
+        // Azure DevOps answers a filter that matches no run with only a continuation token.
+        let route: Route = Box::new(|r| {
+            if r.path.ends_with("/connectionData") {
+                ok(json!({ "authenticatedUser": { "id": "me-1" } }))
+            } else if r.path.ends_with("/pullrequests") {
+                ok(json!({ "value": [rest_pr(9, json!({}))] }))
+            } else if r.path.ends_with("/HierarchyQuery/project/p") {
+                let mut page = list_page(r, json!([]));
+                page["dataProviders"]["ms.vss-build-web.runs-data-provider"] = json!({ "continuationToken": null });
+                ok(page)
+            } else {
+                None
+            }
+        });
+        let bed = Bed::new(route);
+        let listed = cli(bed.app(), &["pr", "list", "--json"]).json();
+        assert_eq!((&listed[0]["id"], &listed[0]["check"]), (&json!(9), &Value::Null));
+        assert_eq!(listed[0]["openThreads"], json!(1));
+    }
+
+    #[test]
+    fn still_fails_when_the_runs_are_not_a_list() {
+        let route: Route = Box::new(|r| {
+            if r.path.ends_with("/connectionData") {
+                ok(json!({ "authenticatedUser": { "id": "me-1" } }))
+            } else if r.path.ends_with("/pullrequests") {
+                ok(json!({ "value": [rest_pr(9, json!({}))] }))
+            } else if r.path.ends_with("/HierarchyQuery/project/p") {
+                ok(list_page(r, json!("broken")))
+            } else {
+                None
+            }
+        });
+        let bed = Bed::new(route);
+        assert_ne!(cli(bed.app(), &["pr", "list", "--json"]).code, 0);
+    }
+
+    #[test]
     fn lists_yours_in_every_project_with_one_search_and_one_call_for_each_project() {
         let other = |id: u64| {
             rest_pr(id, json!({ "repository": { "id":"o", "name":"tools", "project":{"id":"q","name":"Other"} } }))
