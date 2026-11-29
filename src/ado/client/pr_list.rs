@@ -17,6 +17,34 @@ const ARTIFACT_STATS: &str = "TFS.VersionControl.PullRequestListArtifactStatsPro
 impl AdoClient<'_> {
     pub fn list_pull_requests(&self, project: &str, status: &str, review: bool) -> Result<Vec<ListedPullRequest>> {
         let found = self.search_pull_requests(project, status, review)?;
+        self.listed(project, found)
+    }
+
+    /// Your pull requests in every project of the organization: one search of all of it, then
+    /// one call for each project that has any. Newest first, as the search gives them.
+    pub fn list_my_pull_requests_everywhere(&self, status: &str) -> Result<Vec<ListedPullRequest>> {
+        let found = self.search_mine("_apis/git/pullrequests", status)?;
+        let project = |raw: &Value| raw["repository"]["project"]["name"].as_str().unwrap_or_default().to_owned();
+        let mut projects: Vec<String> = Vec::new();
+        for (raw, _) in &found {
+            let name = project(raw);
+            if !projects.contains(&name) {
+                projects.push(name);
+            }
+        }
+        let order: HashMap<u64, usize> =
+            found.iter().enumerate().filter_map(|(at, (raw, _))| Some((raw["pullRequestId"].as_u64()?, at))).collect();
+        let mut rows = Vec::with_capacity(found.len());
+        for name in projects {
+            let some = found.iter().filter(|(raw, _)| project(raw) == name).cloned().collect();
+            rows.extend(self.listed(&name, some)?);
+        }
+        rows.sort_by_key(|row| order.get(&row.pr.id).copied().unwrap_or(usize::MAX));
+        Ok(rows)
+    }
+
+    /// Pull requests of one project, each with its check and how many threads are open: one call for them all.
+    fn listed(&self, project: &str, found: Vec<(Value, Option<Review>)>) -> Result<Vec<ListedPullRequest>> {
         let Some((first, _)) = found.first() else { return Ok(Vec::new()) };
         let project_id = first["repository"]["project"]["id"].as_str().ok_or_else(|| missing("project ID"))?.to_owned();
         let mut artifacts = Vec::with_capacity(found.len());
@@ -63,11 +91,15 @@ impl AdoClient<'_> {
             return active_reviews(&data, project);
         }
 
-        let path = format!("{}/_apis/git/pullrequests", enc(project));
+        self.search_mine(&format!("{}/_apis/git/pullrequests", enc(project)), status)
+    }
+
+    /// The pull requests you opened, from `path`: a project's search, or the organization's.
+    fn search_mine(&self, path: &str, status: &str) -> Result<Vec<(Value, Option<Review>)>> {
         let top = MOST.to_string();
         let me = self.my_id()?;
         let mut page =
-            self.get(&path, &[("searchCriteria.creatorId", &me), ("searchCriteria.status", status), ("$top", &top)])?;
+            self.get(path, &[("searchCriteria.creatorId", &me), ("searchCriteria.status", status), ("$top", &top)])?;
         let rows = page["value"].as_array_mut().map(std::mem::take).ok_or_else(|| missing("pull requests"))?;
         Ok(rows.into_iter().map(|pr| (pr, None)).collect())
     }

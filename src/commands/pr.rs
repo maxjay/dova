@@ -142,8 +142,11 @@ impl Create {
 #[derive(Args)]
 pub struct List {
     /// The ones you or a team of yours were asked to review, instead of the ones you opened
-    #[arg(long)]
+    #[arg(long, conflicts_with = "global")]
     pub review: bool,
+    /// Yours in every project of the organization, not only this one
+    #[arg(long)]
+    pub global: bool,
     /// Which ones
     #[arg(long, default_value = "active", value_parser = ["active", "completed", "abandoned", "all"])]
     pub state: String,
@@ -164,19 +167,30 @@ fn voted(s: Style, vote: &str) -> String {
 
 impl List {
     pub fn run(&self, app: &App) -> Result<Output> {
-        let scope = app.scope()?;
+        // Across the organization no project is needed, so none is asked for.
+        let (org_url, project) = match self.global {
+            true => (app.org_url(None)?, None),
+            false => {
+                let scope = app.scope()?;
+                (scope.org_url, Some(scope.project))
+            }
+        };
         if self.web {
-            return Ok(Output::none().web(true, &my_pull_requests_url(&scope.org_url)));
+            return Ok(Output::none().web(true, &my_pull_requests_url(&org_url)));
         }
-        let ado = app.ado(&scope.org_url);
-        let prs = ado.list_pull_requests(&scope.project, &self.state, self.review)?;
+        let ado = app.ado(&org_url);
+        let prs = match &project {
+            Some(project) => ado.list_pull_requests(project, &self.state, self.review)?,
+            None => ado.list_my_pull_requests_everywhere(&self.state)?,
+        };
+        let place = project.unwrap_or_else(|| "any project".into());
         let s = app.style;
         let text = if prs.is_empty() {
             let which = if self.state == "all" { String::new() } else { format!("{} ", self.state) };
             s.dim(&if self.review {
-                format!("No {which}pull requests in {} ask you for a review.", scope.project)
+                format!("No {which}pull requests in {place} ask you for a review.")
             } else {
-                format!("You have no {which}pull requests in {}.", scope.project)
+                format!("You have no {which}pull requests in {place}.")
             })
         } else {
             let row = |l: &ListedPullRequest| {
@@ -698,6 +712,31 @@ mod tests {
         let row = |id: &str| screen.lines().find(|line| line.contains(id)).unwrap().to_string();
         assert_eq!(row("#9"), "│ #9 │ PR 9  │ web  │ feature/x -> main │ active │ failed │ 1            │");
         assert_eq!(row("#8"), "│ #8 │ PR 8  │ api  │ feature/x -> main │ draft  │ none   │ 0            │");
+    }
+
+    #[test]
+    fn lists_yours_in_every_project_with_one_search_and_one_call_for_each_project() {
+        let other = |id: u64| {
+            rest_pr(id, json!({ "repository": { "id":"o", "name":"tools", "project":{"id":"q","name":"Other"} } }))
+        };
+        let search = mine(json!([rest_pr(9, json!({})), other(12), rest_pr(7, json!({}))]));
+        let bed = Bed::new(Box::new(move |r| {
+            if r.path.ends_with("/HierarchyQuery/project/q") {
+                return ok(list_page(r, json!([run_on(4, "o", "refs/pull/12/merge", 8)])));
+            }
+            search(r)
+        }));
+        let listed = cli(bed.app(), &["pr", "list", "--global", "--json"]).json();
+        let seen: Vec<_> =
+            listed.as_array().unwrap().iter().map(|row| (row["id"].clone(), row["project"].clone())).collect();
+        // In the order the search gave them, whichever project each is in.
+        assert_eq!(seen, [(json!(9), json!("MyProject")), (json!(12), json!("Other")), (json!(7), json!("MyProject"))]);
+        assert_eq!(listed[1]["check"]["id"], 4);
+        assert_eq!(listed[0]["openThreads"], 1);
+        // The organization is searched, not a project: identity, search and one call for each project.
+        assert_eq!(asked_for_the_list(&bed).path, "/_apis/git/pullrequests");
+        assert_eq!(bed.ado.requests().len(), 4);
+        assert!(cli(bed.app(), &["pr", "list", "--global", "--review"]).stderr.contains("cannot be used with"));
     }
 
     #[test]
