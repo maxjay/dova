@@ -72,12 +72,6 @@ pub fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     }
 }
 
-/// The other way: plain text as the HTML a rich-text field shows exactly as typed.
-/// Sent as it is, `Vec<String>` would vanish as a tag and every line break would collapse.
-pub fn to_html(text: &str) -> String {
-    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace("\r\n", "\n").replace('\n', "<br>")
-}
-
 /// Cuts text at `max` characters, saying whether it did so callers can offer `--full`.
 /// What Windows-1252 has where Latin-1 has control characters, from 0x80 to 0x9F.
 const WINDOWS_1252: [char; 32] = [

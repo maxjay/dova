@@ -43,7 +43,7 @@ pub struct Create {
     #[arg(long)]
     pub title: Option<String>,
     /// Description ('-' reads stdin; `![alt](shot.png)` uploads that file)
-    #[arg(long, value_name = "TEXT")]
+    #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
     pub body: Option<String>,
     /// Branch to merge into (default: the repo's default branch)
     #[arg(long, value_name = "BRANCH")]
@@ -343,7 +343,7 @@ pub struct Edit {
     #[arg(long)]
     pub title: Option<String>,
     /// New description ('-' reads stdin; `![alt](shot.png)` uploads that file)
-    #[arg(long, value_name = "TEXT")]
+    #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
     pub body: Option<String>,
     /// Put it back into draft
     #[arg(long, conflicts_with = "ready")]

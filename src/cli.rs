@@ -94,6 +94,8 @@ pub enum Command {
     Wi(wi::Wi),
     /// File a Bug: `dova wi create --type Bug`
     Bug(wi::Bug),
+    /// File a User Story: `dova wi create`
+    Story(wi::Story),
     /// Pull requests
     #[command(subcommand)]
     Pr(pr::Pr),
@@ -135,6 +137,7 @@ impl Command {
             Command::View(c) => c.run(app),
             Command::Wi(c) => c.run(app),
             Command::Bug(c) => c.run(app),
+            Command::Story(c) => c.run(app),
             Command::Pr(c) => c.run(app),
             Command::Pipeline(c) => c.run(app),
             Command::Api(c) => c.run(app),

@@ -6,23 +6,6 @@ use super::types::{BodySection, Change, Comment, PullRequest, Run, Thread, Threa
 use crate::text::strip_html;
 use crate::urls;
 
-pub const WORK_ITEM_FIELDS: [&str; 14] = [
-    "System.Title",
-    "System.WorkItemType",
-    "System.State",
-    "System.TeamProject",
-    "System.AssignedTo",
-    "System.AreaPath",
-    "System.IterationPath",
-    "System.Parent",
-    "System.Description",
-    "Microsoft.VSTS.Common.AcceptanceCriteria",
-    "Microsoft.VSTS.TCM.ReproSteps",
-    "Microsoft.VSTS.Scheduling.StoryPoints",
-    "Microsoft.VSTS.Scheduling.Effort",
-    "Microsoft.VSTS.Scheduling.Size",
-];
-
 /// The estimate, under the name each process gives it: a type has at most one of these.
 pub const POINTS: [&str; 3] =
     ["Microsoft.VSTS.Scheduling.StoryPoints", "Microsoft.VSTS.Scheduling.Effort", "Microsoft.VSTS.Scheduling.Size"];
@@ -57,6 +40,12 @@ fn branch(reference: &Value) -> String {
     name.strip_prefix("refs/heads/").unwrap_or(name).to_string()
 }
 
+/// Whether a work item keeps a rich-text field as Markdown rather than HTML.
+/// Azure DevOps says so only when it was asked for all of the item's fields.
+pub fn is_markdown(raw: &Value, field: &str) -> bool {
+    raw["multilineFieldsFormat"][field].as_str().is_some_and(|format| format.eq_ignore_ascii_case("markdown"))
+}
+
 /// A work item's estimate. After a change of type it can still carry the
 /// old type's, so the standard types are read from their own field only;
 /// a Bug, or a type of your own making, from whichever it has.
@@ -78,7 +67,8 @@ pub fn to_work_item(raw: &Value, org_url: &str) -> WorkItem {
     let id = raw["id"].as_u64().unwrap_or(0);
     let project = text(&fields["System.TeamProject"]);
     let section = |(field, label): &(&str, &str)| {
-        let text = strip_html(&text(&fields[*field])?);
+        let stored = text(&fields[*field])?;
+        let text = if is_markdown(raw, field) { stored.trim().to_string() } else { strip_html(&stored) };
         (!text.is_empty()).then(|| BodySection { label: label.to_string(), text })
     };
     WorkItem {
@@ -230,7 +220,10 @@ pub fn to_work_item_comment(raw: &Value) -> Comment {
         author: raw["createdBy"]["displayName"].as_str().map(str::to_string),
         author_id: raw["createdBy"]["id"].as_str().map(str::to_string),
         published_at: raw["createdDate"].as_str().map(to_the_second),
-        text: strip_html(raw["text"].as_str().unwrap_or("")),
+        text: match raw["text"].as_str().unwrap_or("") {
+            markdown if raw["format"].as_str().is_some_and(|f| f.eq_ignore_ascii_case("markdown")) => markdown.into(),
+            html => strip_html(html),
+        },
         kind: "text".to_string(),
     }
 }
