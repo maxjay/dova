@@ -8,14 +8,14 @@ use url::Url;
 use super::link::link;
 use super::pr::{find_pull_request, pull_request_detail, render_pull_request};
 use super::work_item_table;
-use crate::ado::client::{AdoClient, NewWorkItem};
+use crate::ado::client::{AdoClient, Field, NewWorkItem};
 use crate::ado::map::{body_field, to_work_item, to_work_item_comment};
 use crate::ado::types::{Comment, WorkItem, WorkItemRef};
 use crate::app::App;
 use crate::cli::Output;
 use crate::error::{Error, Kind, Result};
 use crate::par;
-use crate::text::{to_html, truncate, Style};
+use crate::text::{truncate, Style};
 use crate::urls::{enc, looks_like_url, parse_id, parse_work_item_link};
 
 /* ---------------- view ---------------- */
@@ -340,12 +340,76 @@ fn project_team(app: &App, ado: &AdoClient, project: &str, ours: bool) -> Result
 
 /* ---------------- create ---------------- */
 
+/// Severity as Azure Boards names it, from 1 to 4.
+const SEVERITY: [&str; 4] = ["1 - Critical", "2 - High", "3 - Medium", "4 - Low"];
+
+/// What a work item says beyond its title and body, for create and edit alike.
+#[derive(Args, Default)]
+pub struct Details {
+    /// Acceptance criteria, in Markdown ('-' reads stdin)
+    #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
+    pub criteria: Option<String>,
+    /// Story points (effort or size, where the type calls it that)
+    #[arg(long, value_name = "N")]
+    pub points: Option<f64>,
+    /// Priority, from 1 (highest) to 4
+    #[arg(long, value_name = "1-4", value_parser = clap::value_parser!(u8).range(1..=4))]
+    pub priority: Option<u8>,
+    /// A Bug's severity, from 1 (critical) to 4 (low)
+    #[arg(long, value_name = "1-4", value_parser = clap::value_parser!(u8).range(1..=4))]
+    pub severity: Option<u8>,
+    /// Tags, comma-separated: all of them, in place of any it had
+    #[arg(long, value_name = "TAGS", value_delimiter = ',')]
+    pub tags: Vec<String>,
+}
+
+impl Details {
+    fn given(&self) -> bool {
+        self.criteria.is_some()
+            || self.points.is_some()
+            || self.priority.is_some()
+            || self.severity.is_some()
+            || !self.tags.is_empty()
+    }
+
+    /// The fields these set on a `kind` in `project`.
+    fn fields(&self, app: &App, ado: &AdoClient, project: &str, kind: &str) -> Result<Vec<(&'static str, Field)>> {
+        let mut fields = Vec::new();
+        if let Some(text) = &self.criteria {
+            let criteria = app.text(Some(text), "criteria")?;
+            fields.push(("Microsoft.VSTS.Common.AcceptanceCriteria", Field::Markdown(criteria)));
+        }
+        if let Some(value) = self.points {
+            let field = ado.points_field(project, kind)?;
+            let field = field.ok_or_else(|| Error::user(format!("A {kind} has no story points.")))?;
+            fields.push((field, Field::Value(json!(value))));
+        }
+        fields.extend(self.priority.map(|n| ("Microsoft.VSTS.Common.Priority", Field::Value(json!(n)))));
+        let severity = self.severity.map(|n| SEVERITY[usize::from(n) - 1]);
+        fields.extend(severity.map(|name| ("Microsoft.VSTS.Common.Severity", Field::Value(json!(name)))));
+        if !self.tags.is_empty() {
+            let tags: Vec<&str> = self.tags.iter().map(|tag| tag.trim()).filter(|tag| !tag.is_empty()).collect();
+            fields.push(("System.Tags", Field::Value(json!(tags.join("; ")))));
+        }
+        Ok(fields)
+    }
+}
+
+/// At most one of these texts can be read from stdin.
+fn one_stdin(texts: &[(&str, Option<&str>)]) -> Result<()> {
+    let from_stdin: Vec<&str> = texts.iter().filter(|(_, text)| *text == Some("-")).map(|(name, _)| *name).collect();
+    match from_stdin.as_slice() {
+        [first, second, ..] => Err(Error::user(format!("Only one of {first} and {second} can read stdin."))),
+        _ => Ok(()),
+    }
+}
+
 #[derive(Args, Default)]
 pub struct CreateArgs {
     /// The title ('-' or nothing reads stdin)
     pub title: Option<String>,
-    /// Description ('-' reads stdin)
-    #[arg(long, value_name = "TEXT")]
+    /// What it is, in Markdown: the description, or a Bug's repro steps ('-' reads stdin)
+    #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
     pub body: Option<String>,
     /// Make it a child of this work item
     #[arg(long, value_name = "ID")]
@@ -363,6 +427,8 @@ pub struct CreateArgs {
     #[arg(short, long)]
     pub web: bool,
     #[command(flatten)]
+    pub details: Details,
+    #[command(flatten)]
     pub place: PlaceArgs,
 }
 
@@ -376,8 +442,8 @@ pub struct Created {
     pub linked: Option<String>,
 }
 
-/// A link to `file[:line]` in the repo, at the commit that's checked out.
-fn permalink(app: &App, at: &str) -> Result<String> {
+/// Where `file[:line]` is, as a Markdown link to it in the repo at the commit that's checked out.
+fn found_in(app: &App, at: &str) -> Result<String> {
     let scope = app.scope()?;
     let repo = scope.need_repo("wi create --at")?;
     let (file, line) = match at.rsplit_once(':') {
@@ -396,18 +462,22 @@ fn permalink(app: &App, at: &str) -> Result<String> {
             [("line", start.as_str()), ("lineEnd", end.as_str()), ("lineStartColumn", "1"), ("lineEndColumn", "1")];
         url.query_pairs_mut().extend_pairs(on_line);
     }
-    Ok(url.into())
+    let shown = at.replace('[', "\\[").replace(']', "\\]");
+    Ok(format!("Found in [{shown}]({url}) at `{}`", &commit[..commit.len().min(7)]))
 }
 
 pub fn create_work_item(app: &App, kind: &str, args: &CreateArgs) -> Result<Created> {
+    let title = args.title.as_deref().or(Some("-"));
+    one_stdin(&[
+        ("the title", title),
+        ("--body", args.body.as_deref()),
+        ("--criteria", args.details.criteria.as_deref()),
+    ])?;
     let title = app.text(args.title.as_deref(), "title")?;
-    // The field is HTML: the body goes in as typed, and the permalink as a link.
-    let mut description =
-        args.body.as_deref().map(|body| app.text(Some(body), "body")).transpose()?.map(|body| to_html(&body));
+    let mut body = args.body.as_deref().map(|body| app.text(Some(body), "body")).transpose()?;
     if let Some(at) = &args.at {
-        let url = to_html(&permalink(app, at)?);
-        let found = format!("Found in: <a href=\"{url}\">{url}</a>");
-        description = Some(description.map_or(found.clone(), |body| format!("{body}<br><br>{found}")));
+        let found = found_in(app, at)?;
+        body = Some(body.map_or(found.clone(), |body| format!("{body}\n\n{found}")));
     }
     let parent_id = match &args.parent {
         Some(parent) => {
@@ -422,15 +492,18 @@ pub fn create_work_item(app: &App, kind: &str, args: &CreateArgs) -> Result<Crea
         Some(user) if is_me(user) => ado.me()?,
         other => other.clone(),
     };
+    let mut fields: Vec<(&str, Field)> =
+        body.map(|body| (body_field(kind).0, Field::Markdown(body))).into_iter().collect();
+    fields.extend(args.details.fields(app, &ado, &scope.project, kind)?);
     let item = ado.create_work_item(&NewWorkItem {
         project: scope.project.clone(),
         kind: kind.to_string(),
         title,
         area_path: Some(place.area),
         iteration_path: Some(place.iteration),
-        description,
         assigned_to,
         parent_id,
+        fields,
     })?;
     let linked = if args.link { Some(link(app, &[item.id.to_string()])?.branch) } else { None };
     Ok(Created { item, team: place.team, warnings: place.warnings, linked })
@@ -454,7 +527,7 @@ fn create(app: &App, kind: &str, args: &CreateArgs) -> Result<Output> {
 #[derive(Args)]
 pub struct Create {
     /// Work item type
-    #[arg(long = "type", value_name = "TYPE", default_value = "Task")]
+    #[arg(long = "type", value_name = "TYPE", default_value = "User Story")]
     pub kind: String,
     #[command(flatten)]
     pub args: CreateArgs,
@@ -472,6 +545,18 @@ impl Bug {
     }
 }
 
+#[derive(Args)]
+pub struct Story {
+    #[command(flatten)]
+    pub args: CreateArgs,
+}
+
+impl Story {
+    pub fn run(&self, app: &App) -> Result<Output> {
+        create(app, "User Story", &self.args)
+    }
+}
+
 /* ---------------- edit and comment ---------------- */
 
 #[derive(Args, Default)]
@@ -481,15 +566,14 @@ pub struct Edit {
     /// New title
     #[arg(long)]
     pub title: Option<String>,
-    /// New description ('-' reads stdin)
-    #[arg(long, value_name = "TEXT")]
+    /// New description, in Markdown: a Bug's repro steps ('-' reads stdin)
+    #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
     pub body: Option<String>,
     /// Turn it into this type (Bug, Feature, User Story, …)
     #[arg(long = "type", value_name = "TYPE")]
     pub kind: Option<String>,
-    /// Story points (effort or size, where the type calls it that)
-    #[arg(long, value_name = "N")]
-    pub points: Option<f64>,
+    #[command(flatten)]
+    pub details: Details,
     /// Assign it ("me" for yourself, "none" for nobody)
     #[arg(long, value_name = "USER")]
     pub assignee: Option<String>,
@@ -506,7 +590,7 @@ pub struct Edit {
     #[arg(long)]
     pub team: Option<String>,
     /// Also say this in its discussion ('-' reads stdin)
-    #[arg(long, value_name = "TEXT")]
+    #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
     pub comment: Option<String>,
 }
 
@@ -514,14 +598,14 @@ impl Edit {
     pub fn run(&self, app: &App) -> Result<Output> {
         let fields_given =
             [&self.title, &self.body, &self.kind, &self.assignee, &self.iteration, &self.area, &self.state];
-        if fields_given.iter().all(|given| given.is_none()) && self.points.is_none() && self.comment.is_none() {
+        if fields_given.iter().all(|given| given.is_none()) && !self.details.given() && self.comment.is_none() {
             return Err(Error::user("Nothing to change.").hint(
-                "Pass any of --title, --body, --type, --points, --assignee, --iteration, --area, --state, --comment.",
+                "Pass any of --title, --body, --type, --criteria, --points, --priority, --severity, --tags, \
+                 --assignee, --iteration, --area, --state, --comment.",
             ));
         }
-        if self.body.as_deref() == Some("-") && self.comment.as_deref() == Some("-") {
-            return Err(Error::user("Only one of --body and --comment can read stdin."));
-        }
+        let texts = [("--body", &self.body), ("--criteria", &self.details.criteria), ("--comment", &self.comment)];
+        one_stdin(&texts.map(|(name, text)| (name, text.as_deref())))?;
         let (id, ado) = locate(app, &self.id_or_url)?;
         let item = ado.work_item(id)?;
         let project = item.project.clone().unwrap_or_default();
@@ -530,28 +614,26 @@ impl Edit {
         let kind = self.kind.clone().unwrap_or_else(|| was.clone());
         let ((body, shown_as), (old_body, _)) = (body_field(&kind), body_field(&was));
 
-        let mut fields: Vec<(&str, Value)> = Vec::new();
-        fields.extend(self.kind.as_ref().map(|kind| ("System.WorkItemType", json!(kind))));
-        fields.extend(self.title.as_ref().map(|title| ("System.Title", json!(title))));
+        let value = |value: &str| Field::Value(json!(value));
+        let mut fields: Vec<(&str, Field)> = Vec::new();
+        fields.extend(self.kind.as_deref().map(|kind| ("System.WorkItemType", value(kind))));
+        fields.extend(self.title.as_deref().map(|title| ("System.Title", value(title))));
         match &self.body {
-            Some(text) => fields.push((body, json!(to_html(&app.text(Some(text), "body")?)))),
+            Some(text) => fields.push((body, Field::Markdown(app.text(Some(text), "body")?))),
             // Its text would otherwise stay behind in a field the new type's form doesn't show.
             None if body != old_body && !item.body.iter().any(|section| section.label == shown_as) => {
-                fields.extend(ado.work_item_field(id, old_body)?.map(|html| (body, json!(html))));
+                fields.extend(ado.work_item_text(id, old_body)?.map(|text| (body, text)));
             }
             None => {}
         }
-        if let Some(value) = self.points {
-            let field = ado.points_field(&project, &kind)?;
-            fields.push((field.ok_or_else(|| Error::user(format!("A {kind} has no story points.")))?, json!(value)));
-        }
+        fields.extend(self.details.fields(app, &ado, &project, &kind)?);
         match self.assignee.as_deref() {
-            Some(user) if is_me(user) => fields.extend(ado.me()?.map(|me| ("System.AssignedTo", json!(me)))),
-            Some(user) if user.eq_ignore_ascii_case("none") => fields.push(("System.AssignedTo", json!(""))),
-            Some(user) => fields.push(("System.AssignedTo", json!(user))),
+            Some(user) if is_me(user) => fields.extend(ado.me()?.map(|me| ("System.AssignedTo", value(&me)))),
+            Some(user) if user.eq_ignore_ascii_case("none") => fields.push(("System.AssignedTo", value(""))),
+            Some(user) => fields.push(("System.AssignedTo", value(user))),
             None => {}
         }
-        fields.extend(self.area.as_ref().map(|area| ("System.AreaPath", json!(area))));
+        fields.extend(self.area.as_deref().map(|area| ("System.AreaPath", value(area))));
         if let Some(wanted) = &self.state {
             // Each type has its own states, so a wrong one is answered with the right ones.
             let states = ado.work_item_states(&project, &kind)?;
@@ -559,7 +641,7 @@ impl Edit {
                 Error::user(format!("A {kind} has no state \"{wanted}\"."))
                     .hint(format!("Use one of: {}", states.join(", ")))
             })?;
-            fields.push(("System.State", json!(state)));
+            fields.push(("System.State", value(state)));
         }
         match self.iteration.as_deref() {
             Some("current") => {
@@ -571,16 +653,16 @@ impl Edit {
                 let sprint = ado.current_iteration(&project, &team)?.ok_or_else(|| {
                     Error::not_found(format!("Team \"{team}\" has no current sprint.")).hint("Pass --iteration <path>.")
                 })?;
-                fields.push(("System.IterationPath", json!(sprint)));
+                fields.push(("System.IterationPath", value(&sprint)));
             }
-            Some(path) => fields.push(("System.IterationPath", json!(path))),
+            Some(path) => fields.push(("System.IterationPath", value(path))),
             None => {}
         }
         let comment = self.comment.as_deref().map(|text| app.text(Some(text), "comment")).transpose()?;
 
         let item = if fields.is_empty() { item } else { ado.update_work_item(id, &fields)? };
         if let Some(comment) = &comment {
-            ado.add_work_item_comment(&project, id, &to_html(comment))?;
+            ado.add_work_item_comment(&project, id, comment)?;
         }
         let s = app.style;
         let text = |value: &Option<String>| value.clone().unwrap_or_else(|| "?".into());
@@ -666,11 +748,17 @@ mod tests {
         })
     }
 
-    /// The field values a new work item was created with, in the order sent.
-    fn created_with(bed: &Bed) -> Vec<Value> {
+    /// What a new work item was created with: each operation's path and value, in the order sent.
+    fn created(bed: &Bed) -> Vec<(String, Value)> {
         let requests = bed.ado.requests();
         let create = requests.iter().find(|r| r.path.contains("/workitems/$")).expect("a work item was created");
-        create.body.as_array().unwrap().iter().map(|patch| patch["value"].clone()).collect()
+        let op = |patch: &Value| (patch["path"].as_str().unwrap_or("").to_string(), patch["value"].clone());
+        create.body.as_array().unwrap().iter().map(op).collect()
+    }
+
+    /// The field values a new work item was created with, in the order sent.
+    fn created_with(bed: &Bed) -> Vec<Value> {
+        created(bed).into_iter().filter(|(path, _)| path.starts_with("/fields/")).map(|(_, value)| value).collect()
     }
 
     #[test]
@@ -680,6 +768,59 @@ mod tests {
         assert_eq!(created_with(&bed), [json!("Broken"), json!("P\\Web"), json!("P\\Web\\Sprint 2")]);
         assert!(bed.ado.requests().iter().any(|r| r.path == "/MyProject/_apis/wit/workitems/$Bug"));
         assert_eq!(bed.git.config("dova.team"), None, "there was nothing to choose, so nothing to remember");
+    }
+
+    #[test]
+    fn a_story_is_filed_with_its_criteria_points_priority_and_tags_in_markdown() {
+        let bed = Bed::new(Box::new(|r: &Recorded| {
+            if r.path.ends_with("/workitemtypes/User Story/fields") {
+                ok(json!({ "value": [{ "referenceName": "Microsoft.VSTS.Scheduling.StoryPoints" }] }))
+            } else {
+                project_with(&["Web"])(r)
+            }
+        }));
+        let args = [
+            "story",
+            "Pay by card",
+            "--body",
+            "So that **you** can pay",
+            "--criteria",
+            "- [ ] card works",
+            "--points",
+            "3",
+            "--priority",
+            "2",
+            "--tags",
+            "checkout, ,payments",
+        ];
+        assert_eq!(cli(bed.app(), &args).code, 0);
+        assert!(bed.ado.requests().iter().any(|r| r.path == "/MyProject/_apis/wit/workitems/$User Story"));
+        let markdown = |field: &str| (format!("/multilineFieldsFormat/{field}"), json!("Markdown"));
+        let field = |field: &str, value: Value| (format!("/fields/{field}"), value);
+        assert_eq!(
+            created(&bed)[3..],
+            [
+                field("System.Description", json!("So that **you** can pay")),
+                markdown("System.Description"),
+                field("Microsoft.VSTS.Common.AcceptanceCriteria", json!("- [ ] card works")),
+                markdown("Microsoft.VSTS.Common.AcceptanceCriteria"),
+                field("Microsoft.VSTS.Scheduling.StoryPoints", json!(3.0)),
+                field("Microsoft.VSTS.Common.Priority", json!(2)),
+                field("System.Tags", json!("checkout; payments")),
+            ]
+        );
+
+        // A Bug's severity is named the way Azure Boards names it, and `wi create` makes a story.
+        let bed = Bed::new(project_with(&["Web"]));
+        assert_eq!(cli(bed.app(), &["bug", "x", "--severity", "2"]).code, 0);
+        assert_eq!(created_with(&bed)[3], json!("2 - High"));
+        assert_eq!(cli(bed.app(), &["bug", "x", "--severity", "5"]).code, 1);
+        let bed = Bed::new(project_with(&["Web"]));
+        assert_eq!(cli(bed.app(), &["wi", "create", "x"]).code, 0);
+        assert!(bed.ado.requests().iter().any(|r| r.path.ends_with("/workitems/$User Story")));
+        let bed = Bed::new(project_with(&["Web"]));
+        assert_eq!(cli(bed.app(), &["story", "x", "--body", "-", "--criteria", "-"]).code, 1);
+        assert!(bed.ado.requests().is_empty(), "nothing is filed when two texts would read stdin");
     }
 
     #[test]
@@ -754,13 +895,15 @@ mod tests {
             "--json",
         ];
         assert_eq!(cli(bed.app(), &args).json()["linked"], "feature/x");
-        // The field is HTML: the body shows as typed, and the permalink is a link that reads back as its address.
-        let link = "https://dev.azure.com/contoso/MyProject/_git/web?path=%2Fsrc%2Fauth.ts&amp;version=GCabc123&amp;line=88&amp;lineEnd=89&amp;lineStartColumn=1&amp;lineEndColumn=1";
-        let html = format!("Use Vec&lt;u8&gt;<br>not String<br><br>Found in: <a href=\"{link}\">{link}</a>");
-        assert_eq!(created_with(&bed)[3], json!(html));
+        // A Bug's body is its repro steps, kept as Markdown: as typed, then a link named for the line.
+        let link = "https://dev.azure.com/contoso/MyProject/_git/web?path=%2Fsrc%2Fauth.ts&version=GCabc123&line=88&lineEnd=89&lineStartColumn=1&lineEndColumn=1";
+        let steps = format!("Use Vec<u8>\nnot String\n\nFound in [src/auth.ts:88]({link}) at `abc123`");
         assert_eq!(
-            crate::text::strip_html(&html),
-            format!("Use Vec<u8>\nnot String\n\nFound in: {}", link.replace("&amp;", "&"))
+            created(&bed)[3..],
+            [
+                ("/fields/Microsoft.VSTS.TCM.ReproSteps".to_string(), json!(steps)),
+                ("/multilineFieldsFormat/Microsoft.VSTS.TCM.ReproSteps".to_string(), json!("Markdown")),
+            ]
         );
         assert_eq!(bed.git.config("branch.feature/x.dova-workitems").as_deref(), Some("60"));
     }
@@ -912,7 +1055,8 @@ mod tests {
         assert_eq!(
             patched(&bed),
             json!([
-                set("System.Description", json!("Use Vec&lt;u8&gt;<br>here")),
+                set("System.Description", json!("Use Vec<u8>\nhere")),
+                json!({ "op": "add", "path": "/multilineFieldsFormat/System.Description", "value": "Markdown" }),
                 set("System.AssignedTo", json!("")),
                 set("System.IterationPath", json!("MyProject\\Later")),
             ])
@@ -940,6 +1084,25 @@ mod tests {
         assert_eq!(cli(bed.app(), &["wi", "edit", "5", "--type", "Bug"]).code, 0);
         let moved = set("Microsoft.VSTS.TCM.ReproSteps", json!("<div>Why</div>"));
         assert_eq!(patched(&bed), json!([set("System.WorkItemType", json!("Bug")), moved]));
+
+        // Markdown stays Markdown in its new field.
+        let bed = Bed::new(Box::new(|r: &Recorded| {
+            if r.method == "GET" && r.path.ends_with("/workitems/5") {
+                let format = json!({ "System.Description": "markdown" });
+                ok(json!({ "fields": { "System.Description": "**Why**" }, "multilineFieldsFormat": format }))
+            } else {
+                editable()(r)
+            }
+        }));
+        assert_eq!(cli(bed.app(), &["wi", "edit", "5", "--type", "Bug"]).code, 0);
+        assert_eq!(
+            patched(&bed),
+            json!([
+                set("System.WorkItemType", json!("Bug")),
+                set("Microsoft.VSTS.TCM.ReproSteps", json!("**Why**")),
+                json!({ "op": "add", "path": "/multilineFieldsFormat/Microsoft.VSTS.TCM.ReproSteps", "value": "Markdown" }),
+            ])
+        );
     }
 
     #[test]
@@ -960,7 +1123,8 @@ mod tests {
         let requests = bed.ado.requests();
         let post = requests.iter().find(|r| r.method == "POST" && r.path.ends_with("/comments")).unwrap();
         assert_eq!(post.path, "/MyProject/_apis/wit/workItems/5/comments");
-        assert_eq!(post.body, json!({ "text": "Sized: 3 &lt;points&gt;<br>with the team" }));
+        assert_eq!(post.body, json!({ "text": "Sized: 3 <points>\nwith the team" }));
+        assert_eq!(post.query("format").as_deref(), Some("markdown"));
         assert!(!requests.iter().any(|r| r.method == "PATCH"));
 
         let bed = Bed::new(editable());

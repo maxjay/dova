@@ -20,6 +20,8 @@ impl TicketRead {
         if sections.contains(&Section::Details) {
             let mut details = json!(to_work_item(&self.item, org));
             details["revision"] = self.item["rev"].take();
+            // Which rich-text fields hold Markdown; the rest hold HTML.
+            details["formats"] = self.item["multilineFieldsFormat"].take();
             details["fields"] = self.item["fields"].take();
             result["details"] = details;
         }

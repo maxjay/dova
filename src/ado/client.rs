@@ -4,8 +4,7 @@ use serde_json::{json, Value};
 use url::Url;
 
 use super::map::{
-    body_field, to_change, to_pull_request, to_run, to_thread, to_timeline_record, to_work_item, to_work_item_comment,
-    POINTS, WORK_ITEM_FIELDS,
+    to_change, to_pull_request, to_run, to_thread, to_timeline_record, to_work_item, to_work_item_comment, POINTS,
 };
 use super::types::{
     Anchor, Change, Comment, Iteration, PullRequest, Run, TeamAreas, Thread, TimelineRecord, WorkItem, WorkItemRef,
@@ -47,10 +46,36 @@ pub struct NewWorkItem {
     pub title: String,
     pub area_path: Option<String>,
     pub iteration_path: Option<String>,
-    /// HTML, as the field stores it.
-    pub description: Option<String>,
     pub assigned_to: Option<String>,
     pub parent_id: Option<u64>,
+    /// Everything else it is filed with, by reference name.
+    pub fields: Vec<(&'static str, Field)>,
+}
+
+/// What a work item field is set to.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Field {
+    /// Text for a rich-text field, which Azure Boards keeps as Markdown and shows formatted.
+    Markdown(String),
+    /// Text for a rich-text field that stays HTML, as it was stored.
+    Html(String),
+    /// Anything else, as it is.
+    Value(Value),
+}
+
+impl Field {
+    /// The patch operations that set `field` to this.
+    fn set(&self, field: &str) -> Vec<Value> {
+        let set = |value: Value| json!({ "op": "add", "path": format!("/fields/{field}"), "value": value });
+        match self {
+            Field::Value(value) => vec![set(value.clone())],
+            Field::Html(html) => vec![set(json!(html))],
+            Field::Markdown(text) => vec![
+                set(json!(text)),
+                json!({ "op": "add", "path": format!("/multilineFieldsFormat/{field}"), "value": "Markdown" }),
+            ],
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -84,19 +109,23 @@ impl<'a> AdoClient<'a> {
 
     /// In the order asked; ids that don't exist or can't be seen are left out.
     pub fn work_items(&self, ids: &[u64]) -> Result<Vec<WorkItem>> {
-        self.work_items_fields(ids, &WORK_ITEM_FIELDS)
+        // All fields: only then does Azure DevOps say which rich-text ones are Markdown.
+        self.work_items_fields(ids, None)
     }
 
     pub fn work_item_refs(&self, ids: &[u64]) -> Result<Vec<WorkItemRef>> {
-        let items = self.work_items_fields(ids, &["System.Title", "System.WorkItemType", "System.State"])?;
+        let items = self.work_items_fields(ids, Some(&["System.Title", "System.WorkItemType", "System.State"]))?;
         Ok(items.into_iter().map(WorkItem::into_ref).collect())
     }
 
-    fn work_items_fields(&self, ids: &[u64], fields: &[&str]) -> Result<Vec<WorkItem>> {
+    fn work_items_fields(&self, ids: &[u64], fields: Option<&[&str]>) -> Result<Vec<WorkItem>> {
         let unique = unique(ids.iter().copied());
         let pages: Vec<&[u64]> = unique.chunks(BATCH).collect();
         let fetched = par::map(&pages, |page| {
-            let body = json!({ "ids": page, "fields": fields, "errorPolicy": "omit" });
+            let mut body = json!({ "ids": page, "errorPolicy": "omit" });
+            if let Some(fields) = fields {
+                body["fields"] = json!(fields);
+            }
             self.call(Method::Post, "_apis/wit/workitemsbatch", &[], Some((&body, JSON)))
         });
         let mut found = Vec::with_capacity(unique.len());
@@ -117,19 +146,17 @@ impl<'a> AdoClient<'a> {
     }
 
     pub fn create_work_item(&self, item: &NewWorkItem) -> Result<WorkItem> {
-        let (body, _) = body_field(&item.kind);
-        let fields = [
+        let plain = [
             ("System.Title", Some(&item.title)),
             ("System.AreaPath", item.area_path.as_ref()),
             ("System.IterationPath", item.iteration_path.as_ref()),
-            (body, item.description.as_ref()),
             ("System.AssignedTo", item.assigned_to.as_ref()),
         ];
-        let mut patch: Vec<Value> = fields
+        let mut patch: Vec<Value> = plain
             .iter()
-            .filter_map(|(field, value)| {
-                Some(json!({ "op": "add", "path": format!("/fields/{field}"), "value": (*value)? }))
-            })
+            .filter_map(|(field, value)| Some(Field::Value(json!((*value)?)).set(field)))
+            .chain(item.fields.iter().map(|(field, value)| value.set(field)))
+            .flatten()
             .collect();
         if let Some(parent) = item.parent_id {
             let parent = json!({ "rel": "System.LinkTypes.Hierarchy-Reverse", "url": format!("{}/_apis/wit/workItems/{parent}", self.org_url) });
@@ -141,19 +168,25 @@ impl<'a> AdoClient<'a> {
     }
 
     /// Sets fields on a work item, each by its reference name (`System.Title`).
-    pub fn update_work_item(&self, id: u64, fields: &[(&str, Value)]) -> Result<WorkItem> {
-        let set =
-            |(field, value): &(&str, Value)| json!({ "op": "add", "path": format!("/fields/{field}"), "value": value });
-        let patch = Value::Array(fields.iter().map(set).collect());
+    pub fn update_work_item(&self, id: u64, fields: &[(&str, Field)]) -> Result<WorkItem> {
+        let patch = Value::Array(fields.iter().flat_map(|(field, value)| value.set(field)).collect());
         let path = format!("_apis/wit/workitems/{id}");
         let raw = self.call(Method::Patch, &path, &[], Some((&patch, "application/json-patch+json")))?;
         Ok(to_work_item(&raw, &self.org_url))
     }
 
-    /// One field of a work item exactly as stored (HTML, for the rich-text ones).
-    pub fn work_item_field(&self, id: u64, field: &str) -> Result<Option<String>> {
-        let raw = self.get(&format!("_apis/wit/workitems/{id}"), &[("fields", field)])?;
-        Ok(raw["fields"][field].as_str().map(str::to_string))
+    /// One rich-text field of a work item exactly as stored: Markdown or HTML.
+    pub fn work_item_text(&self, id: u64, field: &str) -> Result<Option<Field>> {
+        // All fields: only then does Azure DevOps say which are Markdown.
+        let raw = self.get(&format!("_apis/wit/workitems/{id}"), &[])?;
+        let markdown = super::map::is_markdown(&raw, field);
+        Ok(raw["fields"][field].as_str().map(|text| {
+            if markdown {
+                Field::Markdown(text.to_string())
+            } else {
+                Field::Html(text.to_string())
+            }
+        }))
     }
 
     /// The states a work item type can be in, in the order its workflow lists them.
@@ -169,11 +202,12 @@ impl<'a> AdoClient<'a> {
         Ok(POINTS.iter().find(has).copied())
     }
 
-    /// Adds to a work item's discussion; `html` is shown as it is.
-    pub fn add_work_item_comment(&self, project: &str, id: u64, html: &str) -> Result<Comment> {
+    /// Adds to a work item's discussion, in Markdown.
+    pub fn add_work_item_comment(&self, project: &str, id: u64, markdown: &str) -> Result<Comment> {
         let path = format!("{}/_apis/wit/workItems/{id}/comments", enc(project));
-        let body = json!({ "text": html });
-        Ok(to_work_item_comment(&self.call(Method::Post, &path, &[("api-version", COMMENTS)], Some((&body, JSON)))?))
+        let body = json!({ "text": markdown });
+        let query = [("api-version", COMMENTS), ("format", "markdown")];
+        Ok(to_work_item_comment(&self.call(Method::Post, &path, &query, Some((&body, JSON)))?))
     }
 
     /* teams */
@@ -664,20 +698,24 @@ mod tests {
     }
 
     #[test]
-    fn a_bugs_body_is_its_repro_steps() {
+    fn markdown_text_is_kept_as_markdown_and_html_as_it_was() {
         let ado = fake_ado(Box::new(|_| Some(json_response(200, wi(10, json!({}))))));
-        let bug = |kind: &str| NewWorkItem {
-            kind: kind.into(),
-            title: "T".into(),
-            description: Some("Steps".into()),
-            ..Default::default()
-        };
-        AdoClient::new(&ado, ORG).create_work_item(&bug("Bug")).unwrap();
-        AdoClient::new(&ado, ORG).create_work_item(&bug("Task")).unwrap();
-        let field = |at: usize| ado.requests()[at].body[1]["path"].clone();
+        let fields = vec![
+            ("System.Description", Field::Markdown("**Why**".into())),
+            ("Microsoft.VSTS.Common.AcceptanceCriteria", Field::Html("<b>old</b>".into())),
+            ("Microsoft.VSTS.Common.Priority", Field::Value(json!(2))),
+        ];
+        let item = NewWorkItem { kind: "User Story".into(), title: "T".into(), fields, ..Default::default() };
+        AdoClient::new(&ado, ORG).create_work_item(&item).unwrap();
         assert_eq!(
-            (field(0), field(1)),
-            (json!("/fields/Microsoft.VSTS.TCM.ReproSteps"), json!("/fields/System.Description"))
+            ado.requests()[0].body,
+            json!([
+                { "op": "add", "path": "/fields/System.Title", "value": "T" },
+                { "op": "add", "path": "/fields/System.Description", "value": "**Why**" },
+                { "op": "add", "path": "/multilineFieldsFormat/System.Description", "value": "Markdown" },
+                { "op": "add", "path": "/fields/Microsoft.VSTS.Common.AcceptanceCriteria", "value": "<b>old</b>" },
+                { "op": "add", "path": "/fields/Microsoft.VSTS.Common.Priority", "value": 2 },
+            ])
         );
     }
 

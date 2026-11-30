@@ -361,7 +361,23 @@ mod tests {
         assert_eq!(named("link").unwrap()["args"], json!(["ids…"]));
         assert_eq!(
             named("wi.create").unwrap()["options"],
-            json!(["type", "body", "parent", "assignee", "at", "link", "team", "area", "iteration", "like"])
+            json!([
+                "type",
+                "body",
+                "parent",
+                "assignee",
+                "at",
+                "link",
+                "criteria",
+                "points",
+                "priority",
+                "severity",
+                "tags",
+                "team",
+                "area",
+                "iteration",
+                "like"
+            ])
         );
         assert!(named("daemon.run").is_none() && named("__complete").is_none() && named("daemon.status").is_some());
     }
